@@ -36,7 +36,10 @@ TG_TOKEN = os.getenv("TELEGRAM_TOKEN")
 TG_CHAT = os.getenv("TELEGRAM_CHAT_ID")
 # Opcional: seu chat privado com o bot, para receber cópias prontas p/ WhatsApp
 TG_CHAT_WA = os.getenv("TELEGRAM_CHAT_ID_WHATSAPP")
-PRODUTOS_WHATSAPP_POR_RODADA = 5  # cópias p/ WhatsApp por rodada
+# Nome público do seu grupo/canal no Telegram (o que vem depois de t.me/).
+# Usado para montar o link de cada post e compartilhar no WhatsApp com foto.
+TG_LINK_PUBLICO = os.getenv("TELEGRAM_LINK_PUBLICO", "ofc_ofertaser").lstrip("@")
+PRODUTOS_WHATSAPP_POR_RODADA = 100  # cópias p/ WhatsApp por rodada (100 = todas)
 # False = o botão "Enviar para o WhatsApp" manda o texto sem emojis (evita o "�").
 # Se quiser testar com emojis, mude para True.
 EMOJIS_NO_BOTAO_WHATSAPP = False
@@ -46,20 +49,31 @@ SHOPEE_URL = "https://open-api.affiliate.shopee.com.br/graphql"
 DESCONTO_MINIMO = 20          # % mínimo de desconto
 AVALIACAO_MINIMA = 4.5        # nota mínima (0 a 5)
 VENDAS_MINIMAS = 100          # mínimo de vendas
-PRODUTOS_POR_RODADA = 5       # ofertas por horário
 INTERVALO_ENTRE_POSTS = int(os.getenv("INTERVALO_ENTRE_POSTS", "60"))  # segundos entre posts
 INTERVALO_ENTRE_RODADAS = 30 * 60  # segundos (30 min)
-# Cada item é uma busca. Edite à vontade; "" = geral (mais vendidos de tudo).
-PALAVRAS_CHAVE = [
-    "",                    # geral
-    "air fryer",           # casa
-    "organizador casa",
-    "utensílios cozinha",
-    "fone bluetooth",      # tecnologia
-    "smartwatch",
-    "carregador turbo",
-    "luminária led",
-    "kit ferramentas",     # utilidades
+# Quantos produtos postar de CADA categoria em cada rodada (os mais vendidos)
+PRODUTOS_POR_CATEGORIA = 5
+
+# Cada categoria tem um nome (aparece no post) e palavras de busca AMPLAS.
+# Quanto mais genérica a palavra, mais variados são os produtos. O bot junta os
+# resultados de todas as palavras da categoria e escolhe os mais vendidos.
+# Edite, apague ou acrescente categorias à vontade.
+CATEGORIAS = {
+    "🏠 Casa e Cozinha": ["casa", "cozinha", "decoração", "organização"],
+    "📱 Tecnologia": ["eletrônicos", "celular", "informática", "áudio"],
+    "👕 Moda": ["roupas", "calçados", "acessórios", "bolsas"],
+    "💄 Beleza e Saúde": ["beleza", "cuidados pessoais", "maquiagem"],
+}
+
+# Quantas páginas de resultados buscar por palavra (mais páginas = mais variedade
+# e menos chance de repetir os mesmos produtos nos próximos dias).
+PAGINAS_POR_BUSCA = 2
+
+# Produtos cujo NOME tenha qualquer uma destas palavras são ignorados.
+# Acrescente o que você não quer no canal (ex.: "capinha", "suplemento"...).
+PALAVRAS_BLOQUEADAS = [
+    "vibrador", "erótico", "erotico", "sexshop", "lubrificante íntimo",
+    "cigarro eletrônico", "vape", "narguilé", "narguile",
 ]
 
 ARQUIVO_POSTADOS = Path("postados.json")
@@ -123,11 +137,18 @@ def buscar_produtos(palavra_chave: str = "", pagina: int = 1, limite: int = 30) 
     return dados["data"]["productOfferV2"]["nodes"]
 
 
+def nome_bloqueado(nome: str) -> bool:
+    nome = (nome or "").lower()
+    return any(palavra.lower() in nome for palavra in PALAVRAS_BLOQUEADAS)
+
+
 def filtrar(produtos: list, ja_postados: set) -> list:
     aprovados = []
     for p in produtos:
         try:
             if str(p["itemId"]) in ja_postados:
+                continue
+            if nome_bloqueado(p.get("productName", "")):
                 continue
             if float(p.get("priceDiscountRate") or 0) < DESCONTO_MINIMO:
                 continue
@@ -182,8 +203,11 @@ def montar_legenda(p: dict) -> str:
         else f"💰 Por apenas <b>{preco}</b>\n"
     )
 
+    categoria = p.get("_categoria")
+    cabecalho = f"<b>{html.escape(categoria)}</b>\n" if categoria else ""
+
     return (
-        f"🔥 <b>{nome}</b>\n\n"
+        f"{cabecalho}🔥 <b>{nome}</b>\n\n"
         f"{linha_preco}"
         f"📉 {desconto}% OFF\n"
         f"⭐ Nota {nota} | 🛒 {vendas} vendidos\n\n"
@@ -197,6 +221,24 @@ def botao_oferta(p: dict) -> str:
     return json.dumps({
         "inline_keyboard": [[{"text": "🛒 Ver oferta na Shopee", "url": p["offerLink"]}]]
     })
+
+
+def link_compartilhar_whatsapp(p: dict):
+    """Link que abre o WhatsApp com o link do post no Telegram (que mostra a foto e
+    o texto com emojis na prévia) + o link de afiliado logo abaixo."""
+    link_post = p.get("_link_post")
+    if not link_post:
+        return None
+    texto = f"{link_post}\n\nCompre aqui: {p['offerLink']}"
+    return "https://api.whatsapp.com/send?text=" + quote(texto, safe="")
+
+
+def botoes_post_canal(p: dict) -> str:
+    linhas = [[{"text": "🛒 Ver oferta na Shopee", "url": p["offerLink"]}]]
+    link_wa = link_compartilhar_whatsapp(p)
+    if link_wa:
+        linhas.append([{"text": "📲 Compartilhar no WhatsApp", "url": link_wa}])
+    return json.dumps({"inline_keyboard": linhas})
 
 
 def postar_telegram(p: dict) -> bool:
@@ -214,7 +256,24 @@ def postar_telegram(p: dict) -> bool:
     )
     if not resp.ok:
         print(f"Falha ao postar {p['itemId']}: {resp.text}")
-    return resp.ok
+        return False
+
+    # Agora que o post existe, sabemos o link dele: acrescenta o botão de compartilhar
+    if TG_LINK_PUBLICO:
+        try:
+            message_id = resp.json()["result"]["message_id"]
+            p["_link_post"] = f"https://t.me/{TG_LINK_PUBLICO}/{message_id}"
+            edit = requests.post(
+                f"https://api.telegram.org/bot{TG_TOKEN}/editMessageReplyMarkup",
+                data={"chat_id": TG_CHAT, "message_id": message_id,
+                      "reply_markup": botoes_post_canal(p)},
+                timeout=30,
+            )
+            if not edit.ok:
+                print(f"Não consegui adicionar o botão de compartilhar: {edit.text}")
+        except (KeyError, ValueError, requests.RequestException) as e:
+            print(f"Botão de compartilhar não adicionado: {e}")
+    return True
 
 
 # ---------------- CÓPIA PARA WHATSAPP (manual) ----------------
@@ -271,10 +330,13 @@ def botao_copia_whatsapp(p: dict) -> str:
         link_wa = "https://api.whatsapp.com/send?text=" + quote(texto, safe="")
         if len(link_wa) <= 2000:
             break
+    link_foto = link_compartilhar_whatsapp(p)
     return json.dumps({
         "inline_keyboard": [
             [{"text": "📋 Copiar texto (com ❌ ✅)",
               "copy_text": {"text": texto_para_copiar(p)}}],
+            [{"text": "📲 Compartilhar no WhatsApp (com foto)", "url": link_foto}]
+            if link_foto else
             [{"text": "📲 Abrir WhatsApp (sem foto/emojis)", "url": link_wa}],
             [{"text": "🛒 Ver oferta na Shopee", "url": p["offerLink"]}],
         ]
@@ -314,37 +376,43 @@ def rodada() -> None:
         print("Já houve envio recente; pulando esta rodada.")
         return
     postados = carregar_postados()
-
-    # Busca cada categoria e ordena por vendas (mais vendidos primeiro)
-    listas = []
-    for kw in random.sample(PALAVRAS_CHAVE, len(PALAVRAS_CHAVE)):
-        try:
-            lista = filtrar(buscar_produtos(kw), postados)
-            lista.sort(key=lambda p: int(p.get("sales") or 0), reverse=True)
-            listas.append(lista)
-        except Exception as e:
-            print(f"Erro ao buscar '{kw}': {e}")
-
-    # Intercala as categorias (1 de cada por vez) e remove duplicados
-    candidatos, vistos = [], set()
-    for i in range(max((len(l) for l in listas), default=0)):
-        for lista in listas:
-            if i < len(lista) and lista[i]["itemId"] not in vistos:
-                vistos.add(lista[i]["itemId"])
-                candidatos.append(lista[i])
-
     enviados = 0
-    for p in candidatos:
-        if enviados >= PRODUTOS_POR_RODADA:
-            break
-        if postar_telegram(p):
-            postados.add(str(p["itemId"]))
-            salvar_postados(postados)
-            enviados += 1
-            if TG_CHAT_WA and enviados <= PRODUTOS_WHATSAPP_POR_RODADA:
-                enviar_copia_whatsapp(p)
-            print(f"Postado: {p['productName'][:60]}")
-            time.sleep(INTERVALO_ENTRE_POSTS)
+
+    for categoria, palavras in CATEGORIAS.items():
+        # Junta os resultados de todas as palavras da categoria (sem repetir)
+        achados, vistos = [], set()
+        for kw in palavras:
+            for pagina in range(1, PAGINAS_POR_BUSCA + 1):
+                try:
+                    resultado = buscar_produtos(kw, pagina)
+                except Exception as e:
+                    print(f"Erro ao buscar '{kw}' (página {pagina}): {e}")
+                    break
+                if not resultado:
+                    break
+                for p in filtrar(resultado, postados):
+                    if p["itemId"] not in vistos:
+                        vistos.add(p["itemId"])
+                        p["_categoria"] = categoria
+                        achados.append(p)
+
+        # Os mais vendidos primeiro
+        achados.sort(key=lambda p: int(p.get("sales") or 0), reverse=True)
+
+        postados_na_categoria = 0
+        for p in achados:
+            if postados_na_categoria >= PRODUTOS_POR_CATEGORIA:
+                break
+            if postar_telegram(p):
+                postados.add(str(p["itemId"]))
+                salvar_postados(postados)
+                enviados += 1
+                postados_na_categoria += 1
+                if TG_CHAT_WA and enviados <= PRODUTOS_WHATSAPP_POR_RODADA:
+                    enviar_copia_whatsapp(p)
+                print(f"Postado [{categoria}]: {p['productName'][:60]}")
+                time.sleep(INTERVALO_ENTRE_POSTS)
+        print(f"{categoria}: {postados_na_categoria} oferta(s) postada(s).")
 
     if enviados:
         ARQUIVO_ULTIMO_ENVIO.write_text(json.dumps({"ts": time.time()}))
