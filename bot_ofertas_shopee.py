@@ -21,6 +21,7 @@ import os
 import random
 import re
 import time
+import unicodedata
 from pathlib import Path
 from urllib.parse import quote
 
@@ -54,16 +55,143 @@ INTERVALO_ENTRE_RODADAS = 30 * 60  # segundos (30 min)
 # Quantos produtos postar de CADA categoria em cada rodada (os mais vendidos)
 PRODUTOS_POR_CATEGORIA = 5
 
-# Cada categoria tem um nome (aparece no post) e palavras de busca AMPLAS.
-# Quanto mais genérica a palavra, mais variados são os produtos. O bot junta os
-# resultados de todas as palavras da categoria e escolhe os mais vendidos.
-# Edite, apague ou acrescente categorias à vontade.
+# Quantas categorias entram em CADA rodada (sorteadas entre todas as abaixo).
+# Com 4 categorias x 5 produtos = 20 ofertas por rodada. Em poucos dias todas
+# as categorias aparecem, então o canal fica variado para públicos diferentes.
+CATEGORIAS_POR_RODADA = 4
+
+# Cada categoria tem:
+#   "buscar": palavras AMPLAS usadas para procurar os mais vendidos na Shopee
+#   "termos": vocabulário que identifica a categoria pelo NOME do produto.
+# O bot classifica cada produto pelo nome, então o rótulo do post sempre combina
+# com o produto (um pen drive nunca aparece como "Moda"). Produtos que não se
+# encaixam em nenhuma categoria são ignorados. Edite à vontade.
 CATEGORIAS = {
-    "🏠 Casa e Cozinha": ["casa", "cozinha", "decoração", "organização"],
-    "📱 Tecnologia": ["eletrônicos", "celular", "informática", "áudio"],
-    "👕 Moda": ["roupas", "calçados", "acessórios", "bolsas"],
-    "💄 Beleza e Saúde": ["beleza", "cuidados pessoais", "maquiagem"],
+    "🏠 Casa e Decoração": {
+        "buscar": ["decoração", "organizador", "banheiro", "quarto"],
+        "termos": ["decoracao", "organizador", "cesto", "prateleira", "tapete", "cortina",
+                   "almofada", "lencol", "cobertor", "toalha", "travesseiro", "luminaria",
+                   "abajur", "quadro", "vaso", "espelho", "gancho", "banheiro", "sapateira",
+                   "cabide", "varal", "lixeira", "edredom", "colcha", "manta", "rodo",
+                   "vassoura", "aspirador", "limpeza", "fita dupla face", "nicho", "chuveiro"],
+    },
+    "🍳 Cozinha": {
+        "buscar": ["cozinha", "utensílios cozinha", "air fryer", "panela"],
+        "termos": ["cozinha", "panela", "frigideira", "air fryer", "fritadeira", "liquidificador",
+                   "batedeira", "cafeteira", "garrafa", "copo", "caneca", "marmita", "pote",
+                   "talher", "prato", "tabua", "ralador", "espremedor", "assadeira", "forma",
+                   "sanduicheira", "chaleira", "termica", "processador", "mixer", "escorredor",
+                   "utensilio", "cozedor", "tempero", "faca"],
+    },
+    "📱 Celulares e Acessórios": {
+        "buscar": ["celular", "capinha", "carregador", "fone bluetooth"],
+        "termos": ["celular", "smartphone", "capinha", "pelicula", "carregador", "cabo usb",
+                   "cabo tipo c", "fone", "headset", "airpods", "bluetooth", "power bank",
+                   "suporte celular", "smartwatch", "relogio inteligente", "tws", "earphone",
+                   "iphone", "samsung", "xiaomi", "gimbal"],
+    },
+    "💻 Informática e Eletrônicos": {
+        "buscar": ["informática", "eletrônicos", "mouse", "teclado"],
+        "termos": ["notebook", "computador", "mouse", "teclado", "pen drive", "pendrive", "otg",
+                   "cartao de memoria", "micro sd", "hd externo", "ssd", "monitor", "webcam",
+                   "roteador", "hub usb", "adaptador", "tv box", "caixa de som", "camera",
+                   "lampada inteligente", "projetor", "tablet", "flash drive", "wifi", "led rgb"],
+    },
+    "👟 Calçados": {
+        "buscar": ["tênis", "sandália", "chinelo", "sapato"],
+        "termos": ["tenis", "sandalia", "chinelo", "sapato", "bota", "rasteirinha", "sapatilha",
+                   "papete", "calcado", "crocs", "havaianas", "salto", "mocassim"],
+    },
+    "👗 Moda Feminina": {
+        "buscar": ["moda feminina", "vestido", "blusa feminina", "bolsa feminina"],
+        "termos": ["feminin", "vestido", "blusa", "saia", "legging", "calcinha", "sutia",
+                   "biquini", "maio", "cropped", "body", "bolsa", "bolsinha", "brinco", "colar",
+                   "pulseira", "anel", "bijuteria", "lenco", "camisola", "tomara que caia"],
+    },
+    "👔 Moda Masculina": {
+        "buscar": ["moda masculina", "camiseta masculina", "bermuda", "cueca"],
+        "termos": ["masculin", "camiseta", "camisa", "bermuda", "cueca", "bone", "jaqueta",
+                   "moletom", "regata", "boxer", "polo", "carteira", "short", "meia", "meias"],
+    },
+    "💄 Beleza e Cuidados": {
+        "buscar": ["beleza", "maquiagem", "skincare", "cabelo"],
+        "termos": ["maquiagem", "batom", "po compacto", "rimel", "sombra", "esmalte", "unha",
+                   "perfume", "hidratante", "creme", "shampoo", "condicionador", "cabelo",
+                   "secador", "chapinha", "escova", "skincare", "serum", "protetor solar",
+                   "necessaire", "pincel", "esponja", "sabonete", "desodorante", "barbeador",
+                   "depilador", "sobrancelha", "cilios", "cosmetico", "beleza"],
+    },
+    "💪 Fitness e Bem-Estar": {
+        "buscar": ["fitness", "academia", "suplemento", "massageador"],
+        "termos": ["fitness", "academia", "treino", "halter", "elastico", "corda de pular", "yoga",
+                   "whey", "creatina", "suplemento", "massageador", "coqueteleira", "squeeze",
+                   "faixa elastica", "termometro", "oximetro", "pilates", "abdominal"],
+    },
+    "👶 Bebê e Infantil": {
+        "buscar": ["bebê", "infantil", "criança", "mamadeira"],
+        "termos": ["bebe", "infantil", "crianca", "mamadeira", "chupeta", "fralda", "mordedor",
+                   "enxoval", "naninha", "kids", "menino", "menina"],
+    },
+    "🧸 Brinquedos e Games": {
+        "buscar": ["brinquedo", "games", "jogo", "pelúcia"],
+        "termos": ["brinquedo", "boneca", "lego", "bloco de montar", "pelucia", "quebra cabeca",
+                   "jogo", "game", "videogame", "console", "joystick", "nintendo", "ps4", "ps5",
+                   "xbox", "tabuleiro", "slime", "pop it", "fidget", "massinha", "controle"],
+    },
+    "🚗 Automotivo e Motos": {
+        "buscar": ["automotivo", "carro", "moto", "capacete"],
+        "termos": ["carro", "automotivo", "veicular", "moto", "motocicleta", "capacete", "pneu",
+                   "volante", "retrovisor", "parabrisa", "farol", "bagageiro", "cera automotiva"],
+    },
+    "🐶 Pet": {
+        "buscar": ["pet", "cachorro", "gato", "ração"],
+        "termos": ["pet", "cachorro", "cao", "gato", "racao", "coleira", "petisco", "comedouro",
+                   "arranhador", "peitoral", "caixa de areia", "bebedouro pet"],
+    },
+    "🔧 Ferramentas e Jardim": {
+        "buscar": ["ferramentas", "parafusadeira", "furadeira", "jardim"],
+        "termos": ["ferramenta", "furadeira", "parafusadeira", "chave de fenda", "alicate",
+                   "martelo", "trena", "broca", "serra", "fita isolante", "jardinagem", "jardim",
+                   "mangueira", "irrigacao", "extensao", "multimetro", "solda", "lanterna"],
+    },
+    "📚 Papelaria e Escritório": {
+        "buscar": ["papelaria", "escritório", "caderno", "mochila"],
+        "termos": ["papelaria", "caderno", "caneta", "lapis", "agenda", "planner", "marca texto",
+                   "estojo", "mochila", "escritorio", "adesivo", "etiqueta", "post it",
+                   "calculadora", "impressora", "papel", "tesoura", "canetinha"],
+    },
+    "🍫 Mercado e Bebidas": {
+        "buscar": ["alimentos", "chocolate", "café", "snack"],
+        "termos": ["alimento", "chocolate", "cafe", "snack", "biscoito", "bala", "cha", "suco",
+                   "bebida", "cereal", "granola", "mel", "azeite", "molho", "doce", "salgadinho"],
+    },
 }
+
+
+def normalizar(texto: str) -> str:
+    """Minúsculas e sem acentos, para comparar nomes de produtos."""
+    t = unicodedata.normalize("NFKD", texto or "")
+    return "".join(c for c in t if not unicodedata.combining(c)).lower()
+
+
+def _compilar(termo: str):
+    t = re.escape(normalizar(termo))
+    # termos curtos: palavra inteira (com plural); longos: início de palavra
+    return re.compile(rf"\b{t}s?\b" if len(termo) <= 4 else rf"\b{t}")
+
+
+_PADROES = {nome: [_compilar(t) for t in cfg["termos"]] for nome, cfg in CATEGORIAS.items()}
+
+
+def classificar(nome_produto: str):
+    """Categoria que melhor combina com o NOME do produto (None se nenhuma)."""
+    n = normalizar(nome_produto)
+    melhor, melhores_pontos = None, 0
+    for categoria, padroes in _PADROES.items():
+        pontos = sum(1 for p in padroes if p.search(n))
+        if pontos > melhores_pontos:
+            melhor, melhores_pontos = categoria, pontos
+    return melhor
 
 # Quantas páginas de resultados buscar por palavra (mais páginas = mais variedade
 # e menos chance de repetir os mesmos produtos nos próximos dias).
@@ -378,10 +506,14 @@ def rodada() -> None:
     postados = carregar_postados()
     enviados = 0
 
-    for categoria, palavras in CATEGORIAS.items():
-        # Junta os resultados de todas as palavras da categoria (sem repetir)
-        achados, vistos = [], set()
-        for kw in palavras:
+    # Sorteia as categorias desta rodada
+    escolhidas = random.sample(list(CATEGORIAS), min(CATEGORIAS_POR_RODADA, len(CATEGORIAS)))
+    print("Categorias desta rodada:", ", ".join(escolhidas))
+
+    # Busca os mais vendidos de todas as palavras das categorias sorteadas
+    pool, vistos = [], set()
+    for categoria in escolhidas:
+        for kw in CATEGORIAS[categoria]["buscar"]:
             for pagina in range(1, PAGINAS_POR_BUSCA + 1):
                 try:
                     resultado = buscar_produtos(kw, pagina)
@@ -393,9 +525,21 @@ def rodada() -> None:
                 for p in filtrar(resultado, postados):
                     if p["itemId"] not in vistos:
                         vistos.add(p["itemId"])
-                        p["_categoria"] = categoria
-                        achados.append(p)
+                        pool.append(p)
 
+    # Classifica cada produto pelo NOME e separa por categoria
+    por_categoria = {c: [] for c in escolhidas}
+    sem_categoria = 0
+    for p in pool:
+        categoria = classificar(p["productName"])
+        if categoria in por_categoria:
+            p["_categoria"] = categoria
+            por_categoria[categoria].append(p)
+        else:
+            sem_categoria += 1
+    print(f"{len(pool)} produtos encontrados; {sem_categoria} fora das categorias sorteadas.")
+
+    for categoria, achados in por_categoria.items():
         # Os mais vendidos primeiro
         achados.sort(key=lambda p: int(p.get("sales") or 0), reverse=True)
 
